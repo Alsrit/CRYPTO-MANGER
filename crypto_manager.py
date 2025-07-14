@@ -1,0 +1,226 @@
+import os
+import shutil
+import subprocess
+import logging
+import ctypes
+import string
+from pathlib import Path
+from typing import List, Dict, Tuple
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+
+# Base directory where containers with .key and .cer files are stored
+CONTAINER_DIR = Path(os.getenv("CONTAINER_DIR", "containers"))
+LOG_FILE = os.getenv("LOG_FILE", "crypto_manager.log")
+
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s: %(message)s",
+)
+
+# Mapping of drive type constants to names
+DRIVE_TYPES = {
+    2: "Removable",
+    3: "Fixed",
+    4: "Network",
+    5: "CD/DVD",
+    6: "RAM",
+}
+
+
+def list_domain_users() -> List[str]:
+    """Return a list of domain users using the `net user /domain` command."""
+    try:
+        output = subprocess.check_output(
+            ["net", "user", "/domain"],
+            text=True,
+            encoding="cp866",
+            errors="ignore",
+        )
+    except Exception as exc:
+        logging.exception("Failed to list domain users: %s", exc)
+        return []
+
+    users: List[str] = []
+    capture = False
+    for line in output.splitlines():
+        if "----" in line:
+            capture = not capture
+            continue
+        if capture:
+            users.extend(line.split())
+    return users
+
+
+def list_drives() -> List[Tuple[str, str]]:
+    """Return a list of available drive letters and their types."""
+    drives: List[Tuple[str, str]] = []
+    bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+    for i in range(26):
+        if bitmask & (1 << i):
+            letter = f"{string.ascii_uppercase[i]}:"
+            dtype = ctypes.windll.kernel32.GetDriveTypeW(f"{letter}\\")
+            drives.append((letter, DRIVE_TYPES.get(dtype, "Unknown")))
+    return drives
+
+
+def scan_containers(container_dir: Path = CONTAINER_DIR) -> List[Dict[str, str]]:
+    """Scan `container_dir` and collect info about each container."""
+    info: List[Dict[str, str]] = []
+    if not container_dir.exists():
+        logging.warning("Container directory %s does not exist", container_dir)
+        return info
+
+    for item in container_dir.iterdir():
+        if not item.is_dir():
+            continue
+        key_exists = any(item.glob("*.key"))
+        cert_path = next(item.glob("*.cer"), None)
+        subject = ""
+        if cert_path:
+            data = cert_path.read_bytes()
+            try:
+                try:
+                    cert = x509.load_pem_x509_certificate(data, default_backend())
+                except ValueError:
+                    cert = x509.load_der_x509_certificate(data, default_backend())
+                subject = cert.subject.rfc4514_string()
+            except Exception as exc:
+                logging.warning("Failed to parse certificate %s: %s", cert_path, exc)
+        info.append({
+            "name": item.name,
+            "has_key": str(key_exists),
+            "has_cert": str(bool(cert_path)),
+            "subject": subject,
+        })
+    return info
+
+
+def user_container_path(username: str, container: str) -> Path:
+    """Return path to user's CryptoPro container directory."""
+    return Path(rf"C:\\Users\\{username}\\AppData\\Roaming\\Crypto Pro\\CSP\\Containers\\{container}")
+
+
+def copy_container(username: str, container: str, container_dir: Path = CONTAINER_DIR) -> None:
+    """Copy container directory to user's profile and set permissions."""
+    src = container_dir / container
+    dst = user_container_path(username, container)
+    logging.info("Copying %s -> %s", src, dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+
+    # Set ownership using icacls
+    subprocess.run(["icacls", str(dst), "/inheritance:r"], capture_output=True)
+    subprocess.run(["icacls", str(dst), "/grant:r", f"{username}:(OI)(CI)F"], capture_output=True)
+
+    cert = next(dst.glob("*.cer"), None)
+    if cert:
+        logging.info("Registering certificate %s", cert)
+        subprocess.run(["certmgr", "-inst", "-file", str(cert), "-cont", dst.name, "-store", "uMy"], capture_output=True)
+
+
+def install_selected(username: str, containers: List[str], container_dir: Path) -> None:
+    for cont in containers:
+        try:
+            copy_container(username, cont, container_dir)
+        except Exception as exc:
+            logging.exception(
+                "Failed to install container %s for %s: %s",
+                cont,
+                username,
+                exc,
+            )
+            raise
+
+
+class App(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("Crypto Manager")
+        self.users = list_domain_users()
+        self.drives = list_drives()
+        self.selected_drive = self.drives[0][0] if self.drives else "C:"
+        self.container_dir = Path(self.selected_drive) / CONTAINER_DIR
+        self.containers = scan_containers(self.container_dir)
+        self.create_widgets()
+
+    def create_widgets(self) -> None:
+        frame = ttk.Frame(self)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+
+        drive_label = ttk.Label(frame, text="Source drive")
+        drive_label.grid(row=0, column=0, sticky=tk.W)
+        drive_values = [f"{d} ({t})" for d, t in self.drives]
+        self.drive_combo = ttk.Combobox(frame, values=drive_values, state="readonly")
+        if drive_values:
+            self.drive_combo.current(0)
+        self.drive_combo.grid(row=1, column=0, sticky=tk.W)
+        self.drive_combo.bind("<<ComboboxSelected>>", self.on_drive_selected)
+
+        user_label = ttk.Label(frame, text="Domain users")
+        user_label.grid(row=2, column=0, sticky=tk.W)
+        self.user_list = tk.Listbox(frame, height=12)
+        self.user_list.grid(row=3, column=0, sticky=tk.NSEW)
+        for user in self.users:
+            self.user_list.insert(tk.END, user)
+
+        cont_label = ttk.Label(frame, text="Available containers")
+        cont_label.grid(row=2, column=1, sticky=tk.W)
+        self.cont_list = tk.Listbox(frame, selectmode=tk.EXTENDED, height=12, width=50)
+        self.cont_list.grid(row=3, column=1, sticky=tk.NSEW)
+        for c in self.containers:
+            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
+            self.cont_list.insert(tk.END, label)
+
+        frame.columnconfigure(0, weight=1)
+        frame.columnconfigure(1, weight=3)
+        frame.rowconfigure(3, weight=1)
+
+        install_btn = ttk.Button(self, text="Install", command=self.on_install)
+        install_btn.pack(fill=tk.X, padx=10, pady=5)
+
+    def on_drive_selected(self, event: tk.Event | None = None) -> None:
+        value = self.drive_combo.get()
+        if not value:
+            return
+        drive = value.split()[0]
+        self.selected_drive = drive
+        self.container_dir = Path(drive) / CONTAINER_DIR
+        self.containers = scan_containers(self.container_dir)
+        self.cont_list.delete(0, tk.END)
+        for c in self.containers:
+            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
+            self.cont_list.insert(tk.END, label)
+
+    def on_install(self) -> None:
+        user_sel = self.user_list.curselection()
+        cont_sel = self.cont_list.curselection()
+        if not user_sel:
+            messagebox.showerror("Error", "Select a user")
+            return
+        if not cont_sel:
+            messagebox.showerror("Error", "Select container(s)")
+            return
+        username = self.user_list.get(user_sel[0])
+        containers = [self.containers[i]['name'] for i in cont_sel]
+        try:
+            install_selected(username, containers, self.container_dir)
+        except Exception as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+        messagebox.showinfo("Success", "Containers installed")
+
+
+def main() -> None:
+    logging.info("Starting Crypto Manager")
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
