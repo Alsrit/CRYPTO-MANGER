@@ -12,6 +12,7 @@ from tkinter import ttk, messagebox, filedialog
 
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
+from cryptography.x509.oid import NameOID
 
 # Base directory where containers with .key and .cer files are stored
 DEFAULT_CONTAINER_DIR = "containers"
@@ -82,6 +83,9 @@ def scan_containers(container_dir: Path = Path(DEFAULT_CONTAINER_DIR)) -> List[D
         key_exists = any(item.glob("*.key"))
         cert_path = next(item.glob("*.cer"), None)
         subject = ""
+        cn = ""
+        not_before = ""
+        not_after = ""
         if cert_path:
             data = cert_path.read_bytes()
             try:
@@ -90,44 +94,75 @@ def scan_containers(container_dir: Path = Path(DEFAULT_CONTAINER_DIR)) -> List[D
                 except ValueError:
                     cert = x509.load_der_x509_certificate(data, default_backend())
                 subject = cert.subject.rfc4514_string()
+                try:
+                    cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+                except IndexError:
+                    cn = ""
+                not_before = cert.not_valid_before.strftime("%Y-%m-%d")
+                not_after = cert.not_valid_after.strftime("%Y-%m-%d")
             except Exception as exc:
                 logging.warning("Failed to parse certificate %s: %s", cert_path, exc)
         info.append({
             "name": item.name,
             "has_key": str(key_exists),
-            "has_cert": str(bool(cert_path)),
+            "cert_file": cert_path.name if cert_path else "",
             "subject": subject,
+            "cn": cn,
+            "not_before": not_before,
+            "not_after": not_after,
         })
     return info
 
 
-def user_container_path(username: str, container: str) -> Path:
+def user_container_path(username: str, container: str, machine: str | None = None) -> Path:
     """Return path to user's CryptoPro container directory."""
+    if machine:
+        return Path(rf"\\\\{machine}\\C$\\Users\\{username}\\AppData\\Roaming\\Crypto Pro\\CSP\\Containers\\{container}")
     return Path(rf"C:\\Users\\{username}\\AppData\\Roaming\\Crypto Pro\\CSP\\Containers\\{container}")
 
 
-def copy_container(username: str, container: str, container_dir: Path = Path(DEFAULT_CONTAINER_DIR)) -> None:
+def copy_container(
+    username: str,
+    container: str,
+    container_dir: Path = Path(DEFAULT_CONTAINER_DIR),
+    machine: str | None = None,
+) -> None:
     """Copy container directory to user's profile and set permissions."""
     src = container_dir / container
-    dst = user_container_path(username, container)
+    dst = user_container_path(username, container, machine)
     logging.info("Copying %s -> %s", src, dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, dirs_exist_ok=True)
 
     # Set ownership using icacls
-    subprocess.run(["icacls", str(dst), "/inheritance:r"], capture_output=True)
-    subprocess.run(["icacls", str(dst), "/grant:r", f"{username}:(OI)(CI)F"], capture_output=True)
+    icacls_cmd = ["icacls", str(dst), "/inheritance:r"]
+    if machine:
+        icacls_cmd = ["psexec", rf"\\{machine}"] + icacls_cmd
+    subprocess.run(icacls_cmd, capture_output=True)
+
+    icacls_cmd = ["icacls", str(dst), "/grant:r", f"{username}:(OI)(CI)F"]
+    if machine:
+        icacls_cmd = ["psexec", rf"\\{machine}"] + icacls_cmd
+    subprocess.run(icacls_cmd, capture_output=True)
 
     cert = next(dst.glob("*.cer"), None)
     if cert:
         logging.info("Registering certificate %s", cert)
-        subprocess.run(["certmgr", "-inst", "-file", str(cert), "-cont", dst.name, "-store", "uMy"], capture_output=True)
+        cert_cmd = ["certmgr", "-inst", "-file", str(cert), "-cont", dst.name, "-store", "uMy"]
+        if machine:
+            cert_cmd = ["psexec", rf"\\{machine}"] + cert_cmd
+        subprocess.run(cert_cmd, capture_output=True)
 
 
-def install_selected(username: str, containers: List[str], container_dir: Path) -> None:
+def install_selected(
+    username: str,
+    containers: List[str],
+    container_dir: Path,
+    machine: str | None = None,
+) -> None:
     for cont in containers:
         try:
-            copy_container(username, cont, container_dir)
+            copy_container(username, cont, container_dir, machine)
         except Exception as exc:
             logging.exception(
                 "Failed to install container %s for %s: %s",
@@ -171,6 +206,12 @@ class App(tk.Tk):
         browse_btn = ttk.Button(frame, text="Browse...", command=self.on_browse_dir)
         browse_btn.grid(row=1, column=2, sticky=tk.W)
 
+        host_label = ttk.Label(frame, text="Target PC")
+        host_label.grid(row=0, column=3, sticky=tk.W)
+        self.host_var = tk.StringVar()
+        host_entry = ttk.Entry(frame, textvariable=self.host_var, width=15)
+        host_entry.grid(row=1, column=3, sticky=tk.W)
+
         user_label = ttk.Label(frame, text="Domain users")
         user_label.grid(row=2, column=0, sticky=tk.W)
         self.user_list = tk.Listbox(frame, height=12)
@@ -185,6 +226,7 @@ class App(tk.Tk):
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=3)
+        frame.columnconfigure(3, weight=1)
         frame.rowconfigure(3, weight=1)
 
         install_btn = ttk.Button(self, text="Install", command=self.on_install)
@@ -193,7 +235,10 @@ class App(tk.Tk):
     def update_container_list(self) -> None:
         self.cont_list.delete(0, tk.END)
         for c in self.containers:
-            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
+            label = (
+                f"{c['name']} | {c['cert_file']} | CN:{c['cn']} | "
+                f"{c['not_before']}..{c['not_after']} | key:{c['has_key']}"
+            )
             self.cont_list.insert(tk.END, label)
 
     def on_browse_dir(self) -> None:
@@ -227,8 +272,9 @@ class App(tk.Tk):
             return
         username = self.user_list.get(user_sel[0])
         containers = [self.containers[i]['name'] for i in cont_sel]
+        host = self.host_var.get().strip() or None
         try:
-            install_selected(username, containers, self.container_dir)
+            install_selected(username, containers, self.container_dir, host)
         except Exception as exc:
             messagebox.showerror("Error", str(exc))
             return
