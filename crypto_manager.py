@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import List, Dict, Tuple
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 
 # Base directory where containers with .key and .cer files are stored
-CONTAINER_DIR = Path(os.getenv("CONTAINER_DIR", "containers"))
-LOG_FILE = os.getenv("LOG_FILE", "crypto_manager.log")
+DEFAULT_CONTAINER_DIR = "containers"
+LOG_FILE = "crypto_manager.log"
 
 logging.basicConfig(
     filename=LOG_FILE,
@@ -69,7 +69,7 @@ def list_drives() -> List[Tuple[str, str]]:
     return drives
 
 
-def scan_containers(container_dir: Path = CONTAINER_DIR) -> List[Dict[str, str]]:
+def scan_containers(container_dir: Path = Path(DEFAULT_CONTAINER_DIR)) -> List[Dict[str, str]]:
     """Scan `container_dir` and collect info about each container."""
     info: List[Dict[str, str]] = []
     if not container_dir.exists():
@@ -106,7 +106,7 @@ def user_container_path(username: str, container: str) -> Path:
     return Path(rf"C:\\Users\\{username}\\AppData\\Roaming\\Crypto Pro\\CSP\\Containers\\{container}")
 
 
-def copy_container(username: str, container: str, container_dir: Path = CONTAINER_DIR) -> None:
+def copy_container(username: str, container: str, container_dir: Path = Path(DEFAULT_CONTAINER_DIR)) -> None:
     """Copy container directory to user's profile and set permissions."""
     src = container_dir / container
     dst = user_container_path(username, container)
@@ -145,9 +145,10 @@ class App(tk.Tk):
         self.users = list_domain_users()
         self.drives = list_drives()
         self.selected_drive = self.drives[0][0] if self.drives else "C:"
-        self.container_dir = Path(self.selected_drive) / CONTAINER_DIR
+        self.container_dir = Path(self.selected_drive) / DEFAULT_CONTAINER_DIR
         self.containers = scan_containers(self.container_dir)
         self.create_widgets()
+        self.update_container_list()
 
     def create_widgets(self) -> None:
         frame = ttk.Frame(self)
@@ -162,6 +163,14 @@ class App(tk.Tk):
         self.drive_combo.grid(row=1, column=0, sticky=tk.W)
         self.drive_combo.bind("<<ComboboxSelected>>", self.on_drive_selected)
 
+        dir_label = ttk.Label(frame, text="Containers folder")
+        dir_label.grid(row=0, column=1, sticky=tk.W)
+        self.dir_var = tk.StringVar(value=str(self.container_dir))
+        dir_entry = ttk.Entry(frame, textvariable=self.dir_var, width=40)
+        dir_entry.grid(row=1, column=1, sticky=tk.W)
+        browse_btn = ttk.Button(frame, text="Browse...", command=self.on_browse_dir)
+        browse_btn.grid(row=1, column=2, sticky=tk.W)
+
         user_label = ttk.Label(frame, text="Domain users")
         user_label.grid(row=2, column=0, sticky=tk.W)
         self.user_list = tk.Listbox(frame, height=12)
@@ -173,9 +182,6 @@ class App(tk.Tk):
         cont_label.grid(row=2, column=1, sticky=tk.W)
         self.cont_list = tk.Listbox(frame, selectmode=tk.EXTENDED, height=12, width=50)
         self.cont_list.grid(row=3, column=1, sticky=tk.NSEW)
-        for c in self.containers:
-            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
-            self.cont_list.insert(tk.END, label)
 
         frame.columnconfigure(0, weight=1)
         frame.columnconfigure(1, weight=3)
@@ -184,18 +190,31 @@ class App(tk.Tk):
         install_btn = ttk.Button(self, text="Install", command=self.on_install)
         install_btn.pack(fill=tk.X, padx=10, pady=5)
 
+    def update_container_list(self) -> None:
+        self.cont_list.delete(0, tk.END)
+        for c in self.containers:
+            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
+            self.cont_list.insert(tk.END, label)
+
+    def on_browse_dir(self) -> None:
+        path = filedialog.askdirectory(initialdir=str(self.selected_drive))
+        if not path:
+            return
+        self.container_dir = Path(path)
+        self.dir_var.set(str(self.container_dir))
+        self.containers = scan_containers(self.container_dir)
+        self.update_container_list()
+
     def on_drive_selected(self, event: tk.Event | None = None) -> None:
         value = self.drive_combo.get()
         if not value:
             return
         drive = value.split()[0]
         self.selected_drive = drive
-        self.container_dir = Path(drive) / CONTAINER_DIR
+        self.container_dir = Path(drive) / DEFAULT_CONTAINER_DIR
+        self.dir_var.set(str(self.container_dir))
         self.containers = scan_containers(self.container_dir)
-        self.cont_list.delete(0, tk.END)
-        for c in self.containers:
-            label = f"{c['name']} | key:{c['has_key']} | cert:{c['has_cert']} | {c['subject']}"
-            self.cont_list.insert(tk.END, label)
+        self.update_container_list()
 
     def on_install(self) -> None:
         user_sel = self.user_list.curselection()
